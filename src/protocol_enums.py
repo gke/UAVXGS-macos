@@ -312,6 +312,7 @@ class RxType(IntEnum):
     eSpektrum2048Rx = 3
     eCRSFRx = 4          # CRSF/ExpressLRS
     eUnknownRx = 5
+    eFutabaSBus8Rx = 6   # SBus wire format, first 8 channels only
 
 
 # ============================================================================
@@ -1024,6 +1025,7 @@ RX_TYPE_NAMES = {
     RxType.eSpektrum2048Rx: "Spektrum 2048",
     RxType.eCRSFRx: "CRSF/ELRS",
     RxType.eUnknownRx: "Unknown Rx",
+    RxType.eFutabaSBus8Rx: "SBus 8ch",
 }
 
 ARMING_MODE_NAMES = {

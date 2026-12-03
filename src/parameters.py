@@ -560,7 +560,7 @@ PARAM_LIMITS: Dict[int, Tuple[float, float]] = {
     11: (0, 1),
     12: (0, 5),
     13: (0, 255),
-    14: (0, 5),
+    14: (0, 6),
     15: (0, 255),
     16: (0, 15),
     17: (3.4, 20),
@@ -820,4 +820,4 @@ PARAM_BOOT_REQUIRED: set = {
 # Reproduces the FC's ParamMetaDigest() over type+cls+boot+label+min+max+scale.
 # Tag 58 asked for index 0xFF answers with the FC's own digest: a mismatch means this
 # projection is stale, so regenerate it (default_val is outside the digest by design).
-PARAM_META_DIGEST: int = 0x41847D0D
+PARAM_META_DIGEST: int = 0xF85EF399
