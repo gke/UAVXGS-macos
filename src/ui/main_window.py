@@ -465,7 +465,7 @@ PF_TERM_DEFS = {
     8: ('baro', 'Baro', 'Baro not active'),
     9: ('mag', 'Mag', 'Mag in use but not calibrated/active'),
     10: ('batt', 'Batt/Nav', 'Low battery, serial fatal, RTH or navigation active'),
-    11: ('gps_unsupported', 'GPS', 'GPS receiver unsupported (pre-M8 UBX)'),
+    11: ('gps_unsupported', 'GPS', 'GPS receiver unsupported (pre-v6 UBX)'),
 }
 
 
@@ -1878,7 +1878,7 @@ class MainWindow(QMainWindow):
             self.gps_ubx_version.setStyleSheet(
                 "font-weight: bold; color: #e74c3c;")
             self.gps_ubx_version.setToolTip(
-                "pre-M8 UBX: legacy, unsupported")
+                "pre-v6 UBX: unsupported (blocks arming)")
         elif major >= 8:
             self.gps_ubx_version.setText(
                 f"M{major}")
