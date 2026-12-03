@@ -80,6 +80,15 @@ PARAM_WRITE_DRAIN_MS = 5000.0
 PARAM_WRITE_CHUNK_DELAY_MS = 15.0  # gap between chunks of param writes
 PARAM_WRITE_CHUNK_SIZE = 25
 
+# pyserial defaults write_timeout to None = block forever. `write()` is called
+# on the GUI thread (send_param_image writes 527 B from a button handler), so an
+# FC that stops draining its 1024 B USB ring froze the whole application: the
+# commit sat AMBER and the 25 s watchdog could never fire, because the thread
+# that runs it was the one blocked. A healthy 527 B write is ~1 ms, so 2 s is
+# margin without becoming a new way to hang; expiry raises SerialTimeoutException
+# (a SerialException), which the existing handlers already report.
+SERIAL_WRITE_TIMEOUT_S = 2.0
+
 # Single source of truth: one entry per FC Flags bit (main.h struct order).
 # key==bit number matches flags order; (key, name, tooltip) drives both the
 # compact curated view and the "Show all flags" grid so they never drift.
@@ -292,7 +301,9 @@ class TelemetryThread(QThread):
                     % (self.port, ", ".join(available) if available else "none"))
                 return
 
-            self.serial = serial.Serial(self.port, self.baud, timeout=0.1)
+            self.serial = serial.Serial(
+                self.port, self.baud, timeout=0.1,
+                write_timeout=SERIAL_WRITE_TIMEOUT_S)
             # Signal the GUI connected NOW, not only after the first byte: the
             # on_connected(True) handler starts the rawlog session and the
             # param readback. Without this the GUI stays at "Connecting...".
@@ -334,7 +345,8 @@ class TelemetryThread(QThread):
                         break
                     try:
                         self.serial = serial.Serial(
-                            self.port, self.baud, timeout=0.1)
+                            self.port, self.baud, timeout=0.1,
+                            write_timeout=SERIAL_WRITE_TIMEOUT_S)
                     except Exception:
                         if not self._reconnect_pause(backoff):
                             break
@@ -2622,7 +2634,12 @@ class MainWindow(QMainWindow):
                 f"📤 [commit] Sent param image ({len(body)} B + CRC 0x{crc:08X}, "
                 f"{len(packet)} B wired, write()={n})")
         except Exception as e:
-            self._trace(f"❌ [commit] Failed to send param image: {e}", "Errors")
+            self._trace(
+                f"❌ [commit] Failed to send param image: {e} — nothing written, "
+                "interlocks released", "Errors")
+            if self.param_window and hasattr(
+                    self.param_window, '_reconnect_watchdog_timeout'):
+                self.param_window._reconnect_watchdog_timeout()
 
     def send_reboot(self):
         """Authorise the FC to reset after a verified flash commit (tag 78).
