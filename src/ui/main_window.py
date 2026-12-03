@@ -46,6 +46,7 @@ from logger.rawlog import RawLogWriter
 from core.frame_decoder import FrameDecoder
 from ui.replay_window import ReplayWindow
 from ui.identify_window import IdentifyWindow
+from ui.blackbox_window import BlackboxWindow
 
 
 FLAG_USING_GPS_ALT = 1
@@ -236,6 +237,7 @@ class TelemetryThread(QThread):
         self._is_closing = False
         self.reboot_expected = False
         self.reboot_deadline_s = 0.0
+        self._reconnect_pending = False
         self.verbose_serial = os.environ.get("UAVXGS_VERBOSE_SERIAL", "0") == "1"
 
     def arm_reboot_window(self):
@@ -275,7 +277,8 @@ class TelemetryThread(QThread):
             if self.port == "auto":
                 ports = serial.tools.list_ports.comports()
                 for p in ports:
-                    if "USB" in p.description or "ttyUSB" in p.device:
+                    if ("USB" in p.description or "ttyUSB" in p.device
+                            or "ttyACM" in p.device):
                         self.port = p.device
                         break
                 else:
@@ -338,6 +341,7 @@ class TelemetryThread(QThread):
                         backoff = min(backoff * 2.0,
                                       self._RECONNECT_BACKOFF_MAX_S)
                         continue
+                    self._reconnect_pending = True
                     self.connected.emit(True)
                     backoff = self._RECONNECT_BACKOFF_START_S
                     buffer.clear()
@@ -486,6 +490,7 @@ class MainWindow(QMainWindow):
         self._last_reported_boot_diag = -1
         self._last_reported_imu_fault_code = -1
         self._last_reported_imu_fault_detections = -1
+        self._last_link_rx = None
         self.origin_data: Optional[OriginData] = None
         self.control_data: Optional[ControlData] = None
         self.guidance_data: Optional[GuidanceData] = None
@@ -512,7 +517,8 @@ class MainWindow(QMainWindow):
         self.misc_window: Optional[MiscWindow] = None
         self.dfu_flasher_window: Optional[DfuFlasherWindow] = None
         self._identify_window: Optional[IdentifyWindow] = None
-        
+        self.blackbox_window: Optional[BlackboxWindow] = None
+
         self.speech = SpeechController()
         self.anomaly_logger = AnomalyLogger()
         self._anomaly_pending = False
@@ -622,6 +628,9 @@ class MainWindow(QMainWindow):
         replay_action.setShortcut("Ctrl+R")
         replay_action.triggered.connect(self.open_replay)
         file_menu.addAction(replay_action)
+        bb_action = QAction("Open &Blackbox Image…", self)
+        bb_action.triggered.connect(self.open_blackbox)
+        file_menu.addAction(bb_action)
         file_menu.addSeparator()
         exit_action = QAction("E&xit", self)
         exit_action.setShortcut("Ctrl+Q")
@@ -649,6 +658,11 @@ class MainWindow(QMainWindow):
         misc_action.setShortcut("Ctrl+M")
         misc_action.triggered.connect(self.show_misc_window)
         view_menu.addAction(misc_action)
+
+        bb_view_action = QAction("&Blackbox", self)
+        bb_view_action.setShortcut("Ctrl+B")
+        bb_view_action.triggered.connect(self.show_blackbox_window)
+        view_menu.addAction(bb_view_action)
 
         view_menu.addSeparator()
         
@@ -716,6 +730,17 @@ class MainWindow(QMainWindow):
         self.replaying = True
         self.show_replay_window()
 
+    def show_blackbox_window(self):
+        if self.blackbox_window is None:
+            self.blackbox_window = BlackboxWindow(self)
+        self.blackbox_window.show()
+        self.blackbox_window.raise_()
+        self.blackbox_window.activateWindow()
+
+    def open_blackbox(self):
+        self.show_blackbox_window()
+        self.blackbox_window.pick_file()
+
     def show_nav_window(self):
         if self.nav_window is None:
             self.nav_window = NavWindow(self)
@@ -781,8 +806,9 @@ class MainWindow(QMainWindow):
         
         toolbar.addWidget(QLabel("COM:"))
         self.port_combo = QComboBox()
-        self.port_combo.addItems(["auto", "/dev/ttyUSB0", "/dev/ttyUSB1", "/dev/ttyACM0"])
-        self.port_combo.setCurrentText("/dev/ttyUSB0")
+        self.port_combo.addItem("auto")
+        self.port_combo.addItems(self._serial_ports())
+        self.port_combo.setCurrentText("auto")
         self.port_combo.setEditable(True)
         toolbar.addWidget(self.port_combo)
         
@@ -792,20 +818,6 @@ class MainWindow(QMainWindow):
         self.baud_combo.setCurrentText("921600")
         toolbar.addWidget(self.baud_combo)
 
-        toolbar.addWidget(QLabel("Diag:"))
-        self.diag_axis_combo = QComboBox()
-        self.diag_axis_combo.addItem("Off", 0)
-        self.diag_axis_combo.addItem("Pitch", 2)
-        self.diag_axis_combo.addItem("Roll", 1)
-        self.diag_axis_combo.addItem("Yaw", 3)
-        self.diag_axis_combo.addItem("Roll+Pitch", 4)
-        self.diag_axis_combo.setCurrentIndex(1)
-        self.diag_axis_combo.setToolTip(
-            "In-flight diagnostic stream. When not Off, FC sends only high-rate "
-            "diag packets while State==eInFlight (normal telemetry resumes outside)."
-        )
-        toolbar.addWidget(self.diag_axis_combo)
-        
         sep = QFrame()
         sep.setFrameShape(QFrame.VLine)
         toolbar.addWidget(sep)
@@ -829,6 +841,11 @@ class MainWindow(QMainWindow):
         self.misc_btn.setToolTip("Open Misc Packets Window")
         self.misc_btn.setFixedWidth(80)
         toolbar.addWidget(self.misc_btn)
+
+        self.bb_btn = QPushButton("📼 BB")
+        self.bb_btn.setToolTip("Open Blackbox Viewer (Ctrl+B)")
+        self.bb_btn.setFixedWidth(80)
+        toolbar.addWidget(self.bb_btn)
 
         self.flash_btn = QPushButton("⚡ Flash")
         self.flash_btn.setToolTip("Open Firmware Flasher (Ctrl+F)")
@@ -1469,6 +1486,10 @@ class MainWindow(QMainWindow):
             bar.setFixedHeight(14)
             motors_layout.addWidget(bar, row + 1, col)
             self.motor_bars.append(bar)
+        self.throttle_readout = QLabel("CMD --  DEM --  (waiting for Tag 83)")
+        self.throttle_readout.setAlignment(Qt.AlignCenter)
+        self.throttle_readout.setStyleSheet("font-size: 10px; font-weight: bold;")
+        motors_layout.addWidget(self.throttle_readout, 4, 0, 1, 5)
         motors_box.setLayout(motors_layout)
         right_panel.addWidget(motors_box)
         
@@ -1648,22 +1669,16 @@ class MainWindow(QMainWindow):
         self.nav_btn.clicked.connect(self.show_nav_window)
         self.calib_btn.clicked.connect(self.show_calibration_window)
         self.misc_btn.clicked.connect(self.show_misc_window)
+        self.bb_btn.clicked.connect(self.show_blackbox_window)
         self.flash_btn.clicked.connect(self.show_dfu_flasher)
         self.ident_btn.clicked.connect(self.show_identify_window)
         self.esc_btn.clicked.connect(self.enter_esc_programming)
         self.replay_btn.clicked.connect(self.open_replay)
-        self.diag_axis_combo.currentIndexChanged.connect(self._on_diag_axis_changed)
         self.speech_level_combo.currentIndexChanged.connect(self.speech_level_changed)
         
         for btn in [self.connect_btn]:
             btn.setProperty('original_text', btn.text())
         
-    def _on_diag_axis_changed(self, _index: int = 0):
-        axis = int(self.diag_axis_combo.currentData() or 0)
-        if self.connected:
-            self.send_request(PacketTag.MISC, MiscCommand.SET_DIAG_AXIS, axis)
-            self.log_debug(f"📤 Diag axis set to {self.diag_axis_combo.currentText()} ({axis})", "Info")
-
     def enter_esc_programming(self):
         if not self.connected:
             QMessageBox.information(self, "ESC Programming",
@@ -1805,6 +1820,30 @@ class MainWindow(QMainWindow):
             console(f"[BOOT] {msg}")
             self.log_debug(msg, "Warnings")
 
+    def _report_link_rx(self, parsed):
+        """Report the FC's host-to-MCU receive counters, once per change.
+
+        A commit can vanish with no ACK and no trace: the FC's flash-commit ACK
+        is the only proof a config reached flash, and its absence has three
+        indistinguishable causes on the wire - the bytes never left the host,
+        the FC's USB receive ring dropped them, or the FC parser lost sync and
+        never completed the frame. These counters separate them: rx_bytes
+        against the GCS's own tx byte count settles transport, and
+        usb_rx_drops names ring overflow outright. Log-only and edge-triggered:
+        no new indicator, no banner.
+        """
+        now = (getattr(parsed, "rx_bytes", 0),
+               getattr(parsed, "usb_rx_drops", 0),
+               getattr(parsed, "rx_len_errors", 0),
+               getattr(parsed, "param_img_len_errors", 0))
+        if now == self._last_link_rx:
+            return
+        self._last_link_rx = now
+        self.log_debug(
+            f"FC link RX: {now[0]} B received, {now[1]} dropped (ring full), "
+            f"{now[2]} parser restarts, {now[3]} bad-length param images",
+            "Warnings" if (now[1] or now[3]) else "Info")
+
     _GPS_ABSENT_CONFIRM_REPORTS = 3
     _GPS_HAVE_GRACE_S = 1.0
     _MAG_ABSENT_CONFIRM_REPORTS = 3
@@ -1822,14 +1861,34 @@ class MainWindow(QMainWindow):
         FC shows "---" rather than a row of zeroes that would read as a fault.
         """
         major = getattr(f, 'gps_ubx_major', 0)
-        legacy = 0 < major < 8
-        self.gps_ubx_version.setText(
-            f"v{major} legacy" if legacy else f"v{major}" if major else "---")
-        self.gps_ubx_version.setStyleSheet(
-            "font-weight: bold; color: #e74c3c;" if legacy
-            else "font-weight: bold;")
-        self.gps_ubx_version.setToolTip(
-            "pre-M8 UBX: legacy, unsupported" if legacy else "")
+        if major in (6, 7):
+            # Legacy u-blox v6/v7: adequate for fixed‑wing only,
+            # warn on multirotor.  Keep the colour orange but change
+            # the tooltip so the pilot knows the airframe limitation.
+            self.gps_ubx_version.setText(f"M{major} (FW)")
+            self.gps_ubx_version.setStyleSheet(
+                "font-weight: bold; color: #f39c12;")   # orange
+            self.gps_ubx_version.setToolTip(
+                f"Legacy u-blox v{major} (adequate for fixed‑wing; "
+                "use with caution on multirotor)")
+        elif 0 < major < 6:
+            # pre‑v6 receiver – truly unsupported
+            self.gps_ubx_version.setText(
+                f"M{major} legacy")
+            self.gps_ubx_version.setStyleSheet(
+                "font-weight: bold; color: #e74c3c;")
+            self.gps_ubx_version.setToolTip(
+                "pre-M8 UBX: legacy, unsupported")
+        elif major >= 8:
+            self.gps_ubx_version.setText(
+                f"M{major}")
+            self.gps_ubx_version.setStyleSheet(
+                "font-weight: bold;")
+            self.gps_ubx_version.setToolTip("")
+        else:
+            self.gps_ubx_version.setText("---")
+            self.gps_ubx_version.setStyleSheet("font-weight: bold;")
+            self.gps_ubx_version.setToolTip("")
 
         if not getattr(f, 'gps_rx_present', False):
             for lbl in (self.gps_rx_bytes, self.gps_rx_packets, self.gps_rx_drops):
@@ -2085,8 +2144,9 @@ class MainWindow(QMainWindow):
         settings = QSettings("UAVX", "Groundstation")
         # only accept plausible device paths - the editable combo lets any
         # text persist (notes, typos) which would otherwise fail at connect
-        saved_port = str(settings.value("port", "/dev/ttyUSB0"))
-        if not saved_port.startswith("/dev/") and saved_port != "auto":
+        saved_port = str(settings.value("port", "auto"))
+        if saved_port != "auto" and (not saved_port.startswith("/dev/")
+                                     or not os.path.exists(saved_port)):
             saved_port = "auto"
         self.port_combo.setCurrentText(saved_port)
         self.baud_combo.setCurrentText(settings.value("baud", "921600"))
@@ -2136,6 +2196,12 @@ class MainWindow(QMainWindow):
         else:
             self.connect_telemetry()
     
+    def _serial_ports(self):
+        import serial.tools.list_ports
+
+        return [p.device for p in serial.tools.list_ports.comports()
+                if p.device.startswith(("/dev/ttyUSB", "/dev/ttyACM"))]
+
     def connect_telemetry(self):
         self.reset_flight_readouts()
         # Connecting while replaying a log terminates the replay immediately
@@ -2212,6 +2278,9 @@ class MainWindow(QMainWindow):
         self.connect_btn.setEnabled(True)
         
         if connected:
+            if getattr(self.telemetry, "_reconnect_pending", False):
+                self._tx_muted = True
+                self.telemetry._reconnect_pending = False
             self._in_flight = False
             self.gps_detail = GPSDetailData()
             self.esc_btn.setEnabled(True)
@@ -2226,7 +2295,6 @@ class MainWindow(QMainWindow):
             self.status_label.setStyleSheet("color: green; font-weight: bold;")
             self.statusBar().showMessage("Connected to UAVX")
             self.log_debug("✅ Connected to UAVX", "Info")
-            self._on_diag_axis_changed()
             # The connect-time uplink only runs once the FC has proven its
             # main loop is up (first tag-79); while muted, case 79 defers it.
             if not self._tx_muted:
@@ -2391,7 +2459,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self.log_debug(f"❌ Failed to send request: {e}", "Errors")
     
-    def send_raw_packet(self, tag: int, body: bytes):
+    def send_raw_packet(self, tag: int, body: bytes, quiet: bool = False):
         """Send an arbitrary packet with given tag and body"""
         if self._tx_muted:
             self.log_debug("🔇 TX muted until tag 79 - raw packet dropped", "Warnings")
@@ -2409,13 +2477,27 @@ class MainWindow(QMainWindow):
         packet = self._build_packet_with_checksum(raw_data)
         try:
             self.telemetry.write(packet)
-            self.log_debug(f"📤 Sent raw packet: tag={tag}, len={len(body)}", "Info")
+            if not quiet:
+                self.log_debug(f"📤 Sent raw packet: tag={tag}, len={len(body)}", "Info")
         except Exception as e:
             self.log_debug(f"❌ Failed to send raw packet: {e}", "Errors")
     
     def send_test(self, test_id: int, action: int = 0):
         """Send a diagnostic test request (Tag=73). Body: testId, action."""
         self.send_raw_packet(PacketTag.TEST_REQUEST, bytes([test_id, action]))
+
+    def request_bb_block(self, block: int):
+        body = struct.pack('<BBI', PacketTag.MISC,
+                           MiscCommand.BB_DOWNLOAD, block)
+        self.send_raw_packet(PacketTag.REQUEST, body, quiet=True)
+
+    def _on_bb_download_block(self, block: int, crc: int, data: bytes):
+        if self.blackbox_window is not None:
+            self.blackbox_window.on_bb_block(block, crc, data)
+
+    def _on_bb_download_ack(self, ok: bool, reason: int = 0):
+        if self.blackbox_window is not None:
+            self.blackbox_window.on_bb_ack(ok, reason)
 
     def handle_anomaly(self, parsed):
         """FC reported an IMU I2C fault during live flight (tag 74, id 0xff).
@@ -2947,6 +3029,8 @@ class MainWindow(QMainWindow):
             self._last_spoken_batt = batt
 
         alt = getattr(f, 'altitude', 0.0)
+        if not math.isfinite(alt):
+            alt = 0.0
         if alt >= 0:
             # Announce on each 5 m step up (or down) so altitude is spoken
             # without constant chatter. 5.0 is a runtime constant, not a divisor.
@@ -3055,8 +3139,8 @@ class MainWindow(QMainWindow):
             60: "Unused", 61: "Unused", 62: "Calibration", 63: "AFName",
             64: "Wind", 65: "Unused", 66: "SerialPorts", 67: "ExecTime",
             68: "Unused", 69: "LinkStats", 70: "InitState", 71: "ParamRead",
-            76: "I2CErrors", 77: "ParamImage", 79: "State", 81: "GPSDetail",
-            82: "DiagAxis",
+            76: "I2CErrors", 77: "ParamImage", 79: "State", 80: "BBDownload",
+            81: "GPSDetail", 82: "DiagAxis", 83: "Throttle",
         }
         tag_name = TAG_NAMES.get(tag, f"Unknown({tag})")
         tag_ok = "OK" if parsed is not None else "FAIL"
@@ -3071,6 +3155,8 @@ class MainWindow(QMainWindow):
             console(f"[RX] tag={tag} ({tag_name}) {tag_ok} len={len(data)}B{detail}")
         last[tag] = now_t
         self._rx_print_t = last
+        if parsed is None:
+            return
         if self.param_window and hasattr(self.param_window, 'retry_read_if_pending'):
             self.param_window.retry_read_if_pending()
 
@@ -3119,6 +3205,15 @@ class MainWindow(QMainWindow):
                 parts = [f"{rc_name(i)}={round(rc[i]) if math.isfinite(rc[i]) else 'nan'}"
                          for i in range(min(len(rc), 12))]
                 console("[RC] " + " ".join(parts))
+        elif tag == 83 and dump_ok and hasattr(parsed, 'throttle_cmd'):
+            rule = THROTTLE_RULE_NAMES[parsed.throttle_rule] \
+                if 0 <= parsed.throttle_rule < len(THROTTLE_RULE_NAMES) \
+                else str(parsed.throttle_rule)
+            console(f"[THR] cmd={parsed.throttle_cmd:.3f} "
+                  f"dem={parsed.desired_throttle:.3f} "
+                  f"stick={parsed.stick_throttle:.3f} altc={parsed.alt_comp:.3f} "
+                  f"rule={rule} cut={'Y' if parsed.throttle_cut_open else 'N'} "
+                  f"state={parsed.flight_state} t={parsed.time_ms}ms")
         elif tag == 82 and dump_ok and hasattr(parsed, 'axis_sel'):
             axis_names = {0: 'Off', 1: 'Roll', 2: 'Pitch', 3: 'Yaw', 4: 'Roll+Pitch'}
             parts = [f"[DIAG] sel={axis_names.get(parsed.axis_sel, parsed.axis_sel)} state={parsed.state} t={parsed.time_ms}ms"]
@@ -3161,6 +3256,9 @@ class MainWindow(QMainWindow):
                     old_discovered = self.flight_data.discovered_channels if hasattr(self.flight_data, 'discovered_channels') and self.flight_data.discovered_channels else None
                     old_rc_physical = getattr(self.flight_data, 'rc_physical', None)
                     old_rc_flags = getattr(self.flight_data, 'rc_flags', None)
+                    old_thr = {attr: getattr(self.flight_data, attr, None) for attr in
+                               ("throttle_cmd", "throttle_rule", "throttle_cut_open",
+                                "stick_throttle", "af_type_category")}
                     old_gps = {attr: getattr(self.flight_data, attr, 0) for attr in
                                ("gps_lat", "gps_lon", "gps_sats", "gps_fix",
                                 "gps_hacc", "gps_vacc", "gps_sacc", "gps_cacc",
@@ -3175,8 +3273,15 @@ class MainWindow(QMainWindow):
                     old_pwm = None
                     old_rc = None
                     old_discovered = None
+                    old_thr = {}
                     old_gps = {}
                 self.flight_data = parsed
+                # Tag 83 arrives between flight packets; carry its conditioned
+                # throttle decision across the next Tag 13 replacement.
+                if getattr(self, '_throttle_tag_seen', False):
+                    for attr, val in old_thr.items():
+                        if val is not None:
+                            setattr(self.flight_data, attr, val)
                 if old_pwm is not None and not self.flight_data.pwm:
                     self.flight_data.pwm = old_pwm
                 if old_rc is not None and not self.flight_data.rc_channels:
@@ -3267,7 +3372,8 @@ class MainWindow(QMainWindow):
                     # them. That is noise, and it printed a red ❌ immediately
                     # before a correct ✅. Both ACKs are handled on the dedicated
                     # path below.
-                    if at not in (PacketTag.PARAM_COMMIT, PacketTag.PARAM_IMAGE):
+                    if at not in (PacketTag.PARAM_COMMIT, PacketTag.PARAM_IMAGE,
+                                  MiscCommand.BB_DOWNLOAD):
                         ack_handler.handle_ack(at, ok)
 
                     cmd = getattr(self, '_pending_misc_command', None)
@@ -3282,8 +3388,29 @@ class MainWindow(QMainWindow):
                                 self._on_esc_prog_ack()
                             else:
                                 self._on_esc_prog_denied()
+                        elif cmd == MiscCommand.SD_CARD_TEST:
+                            if ok:
+                                self.log_debug("✅ SD card read/write/restore OK", "Info")
+                            else:
+                                self.log_debug(
+                                    "❌ SD card read/write/restore FAILED "
+                                    "(see rawlog for stage)", "Errors")
+                            if self.misc_window is not None:
+                                self.misc_window.on_sd_card_test_result(ok)
+                        elif cmd == MiscCommand.RESET_BB_MANIFEST:
+                            if ok:
+                                self.log_debug("✅ SD flight index reset", "Info")
+                            else:
+                                self.log_debug(
+                                    "❌ SD flight index reset refused or failed",
+                                    "Errors")
+                            if self.misc_window is not None:
+                                self.misc_window.on_reset_bb_manifest_result(ok)
                         elif self.calib_window is not None:
                             self.calib_window.on_misc_ack(cmd, ok)
+
+                    if at == MiscCommand.BB_DOWNLOAD:
+                        self._on_bb_download_ack(ok, parsed.get('ack_reason', 0))
 
                     if at in (PacketTag.PARAM_COMMIT, PacketTag.PARAM_IMAGE):
                         # The ACK reflects whether the config (+ name) is
@@ -3303,6 +3430,11 @@ class MainWindow(QMainWindow):
                         else:
                             self.log_debug("❌ Flash commit FAILED — params NOT saved",
                                            "Errors")
+
+            case 80:
+                if isinstance(parsed, bytes) and len(parsed) >= 8:
+                    block, crc = struct.unpack_from('<II', parsed, 0)
+                    self._on_bb_download_block(block, crc, parsed[8:])
 
             case 59:
                 self.guidance_data = parsed
@@ -3430,6 +3562,7 @@ class MainWindow(QMainWindow):
                 # fault was parsed and then silently dropped.
                 self._report_imu_fault(parsed)
                 self._report_boot_diag(parsed)
+                self._report_link_rx(parsed)
                 # tag-67 carries the same Config.BootDiag as the one-shot
                 # tag-68, but streams continuously, so its edge is the reliable
                 # post-commit boot trigger when tag-68 is lost across a USB
@@ -3465,6 +3598,19 @@ class MainWindow(QMainWindow):
             case 81:
                 packet_logger.log_received(81, "GPSD", parsed)
                 self._merge_gps_detail(parsed)
+
+            case 83:
+                self.throttle_data = parsed
+                packet_logger.log_received(83, "THROTTLE", parsed)
+                self._throttle_tag_seen = True
+                if self.flight_data is None:
+                    self.flight_data = FlightData()
+                for attr in ("flight_state", "throttle_rule", "af_type_category",
+                             "throttle_cut_open", "throttle_cmd", "desired_throttle",
+                             "alt_comp", "stick_throttle"):
+                    setattr(self.flight_data, attr,
+                            getattr(parsed, attr, getattr(self.flight_data, attr)))
+                data_manager.update_flight_data(self.flight_data)
 
             case 74:
                 packet_logger.log_received(74, "TESTRSP", parsed)
@@ -4189,22 +4335,29 @@ class MainWindow(QMainWindow):
         s = self.link_stats
 
         bold = "font-weight: bold; color:"
-        self.link_lq.setText(f"{s.uplink_lq}%")
+        have_stats = s.uplink_lq > 0
+        none_c = "#7f8c8d"
+        self.link_lq.setText(f"{s.uplink_lq}%" if have_stats else "--")
         lq_c = "#22cc22" if s.uplink_lq >= 80 else "#ff8800" if s.uplink_lq >= 50 else "#e74c3c"
-        self.link_lq.setStyleSheet(f"{bold} {lq_c};")
-        self.link_rssi.setText(f"{s.uplink_rssi}")
+        self.link_lq.setStyleSheet(f"{bold} {lq_c if have_stats else none_c};")
+        self.link_rssi.setText(f"{s.uplink_rssi} dBm" if have_stats else "--")
         rssi_c = "#22cc22" if s.uplink_rssi >= -90 else "#ff8800" if s.uplink_rssi >= -100 else "#e74c3c"
-        self.link_rssi.setStyleSheet(f"{bold} {rssi_c};")
-        self.link_snr.setText(f"{s.uplink_snr}")
+        self.link_rssi.setStyleSheet(f"{bold} {rssi_c if have_stats else none_c};")
+        self.link_snr.setText(f"{s.uplink_snr} dB" if have_stats else "--")
         snr_c = "#22cc22" if s.uplink_snr >= 6 else "#ff8800" if s.uplink_snr >= 0 else "#e74c3c"
-        self.link_snr.setStyleSheet(f"{bold} {snr_c};")
+        self.link_snr.setStyleSheet(f"{bold} {snr_c if have_stats else none_c};")
         self.link_losses.setText(f"{s.rc_signal_losses}")
         self.link_failsafes.setText(f"{s.rc_failsafes}")
         fs_c = "#22cc22" if s.rc_failsafes == 0 else "#e74c3c"
         self.link_failsafes.setStyleSheet(f"{bold} {fs_c};")
 
     def update_motors_display(self, f):
-        throttle = getattr(f, 'desired_throttle', 0.0)
+        demand = getattr(f, 'desired_throttle', 0.0)
+        cmd = getattr(f, 'throttle_cmd', 0.0)
+        have_cmd = getattr(self, '_throttle_tag_seen', False) and math.isfinite(cmd)
+        # Main shows the conditioned command; RC stick/channel configuration is
+        # still available from the RC and parameter views.
+        throttle = cmd if have_cmd else demand
         pwm = getattr(f, 'pwm', None)
         if pwm is not None:
             for i in range(min(len(self.motor_bars), len(pwm))):
@@ -4224,6 +4377,17 @@ class MainWindow(QMainWindow):
         else:
             for bar in self.motor_bars:
                 bar.setValue(0)
+
+        rule = getattr(f, 'throttle_rule', 0)
+        rname = THROTTLE_RULE_NAMES[rule] \
+            if 0 <= rule < len(THROTTLE_RULE_NAMES) else str(rule)
+        cut = getattr(f, 'throttle_cut_open', False)
+        dem_s = f"{demand * 100:5.1f}%" if math.isfinite(demand) else "  nan"
+        if have_cmd:
+            self.throttle_readout.setText(
+                f"CMD {cmd * 100:5.1f}%  DEM {dem_s}  {rname}  cut={'Y' if cut else 'N'}")
+        else:
+            self.throttle_readout.setText(f"CMD -- (no Tag 83)  DEM {dem_s}")
 
     def update_controls_display(self, f):
         if hasattr(f, 'rc_channels') and len(f.rc_channels) >= 4:
