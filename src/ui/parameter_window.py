@@ -4175,7 +4175,11 @@ class ParameterWindow(QMainWindow):
             ("Ext Mag", 0), ("Autoland", 1), ("Use Mag", 2),
             ("Emulation", 3, True, "Emulation disabled — commissioning is real flight only."),
             ("AH Alarm", 4), ("Offset Home", 5),
-            ("Unused 1-6", 6, True), ("Yaw Clamp", 7),
+            ("Batt I/V", 6, False,
+             "Batt I/V — battery current and voltage sensors fitted. When clear, "
+             "the FC forces the low-battery alarm false, reports 0 V and 0 A, "
+             "and skips the voltage feedforward."),
+            ("Yaw Clamp", 7),
         ]
         for i, item in enumerate(config1_bits):
             name, bit = item[0], item[1]
@@ -4187,9 +4191,11 @@ class ParameterWindow(QMainWindow):
             if bit == 2:
                 cb.setToolTip("Use Mag — when clear, magnetometer is completely ignored "
                               "(no fusion, no calibration/preflight mag requirement).")
+            elif tip and not unused:
+                cb.setToolTip(tip)
             if unused:
                 cb.setEnabled(False)
-                cb.setToolTip(tip if tip else "Unused — free config bit (Config1 bit 6). Emulation now implies the 4-WP test mission.")
+                cb.setToolTip(tip if tip else "Unused — free config bit.")
             layout.addWidget(cb, i // 2, (i % 2) + 1)
             self.config1_checks.append(cb)
 
@@ -5493,7 +5499,7 @@ class ParameterWindow(QMainWindow):
         # DEFAULT_CONFIG1 in params.c; Config2 = Batt Comp + Have GPS + Nav Beep,
         # mirroring DEFAULT_CONFIG2. A GPS-less airframe clears Have GPS as a
         # conscious act.
-        self._set_config_default(ParamIndex.CONFIG1_BITS, int(Config1Bits.eUseRTHDescend | Config1Bits.eUseAltHoldAlarm | Config1Bits.eUseMag))
+        self._set_config_default(ParamIndex.CONFIG1_BITS, int(Config1Bits.eUseRTHDescend | Config1Bits.eUseAltHoldAlarm | Config1Bits.eUseMag | Config1Bits.eUseBattIV))
         self._set_config_default(ParamIndex.CONFIG2_BITS, int(Config2Bits.eUseBatteryComp | Config2Bits.eUseGPS | Config2Bits.eUseNavBeep))
         
         self.update_config_display()

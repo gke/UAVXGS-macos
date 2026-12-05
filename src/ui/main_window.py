@@ -182,7 +182,7 @@ FLAG_BIT_DEFS = {
     # 85 = GPSActive: live UBX-frame-flowing flag, cleared by the nav timeout.
     85: ('gps_active', 'GPSActive', 'UBX frames flowing (live; clears ~2 s after the last valid sentence)'),
     86: ('gyros_erected', 'GyrosErected', 'Gyro bias grab succeeded this arming (used by the in-flight bias observer)'),
-    87: ('unused87', 'unused87', 'Reserved'),
+    87: ('batt_iv', 'BattIV', 'Battery current/voltage sensing fitted (Config1 bit 6); when clear the FC forces the low-battery alarm false and reports 0 V / 0 A'),
     88: ('baro_hot', 'BaroHot', 'Barometer warm: 200 samples or 10 s after boot'),
     89: ('unused89', 'unused89', 'Reserved'),
     90: ('unused90', 'unused90', 'Reserved'),
@@ -3144,6 +3144,23 @@ class MainWindow(QMainWindow):
             self.gps_detail.signals = parsed.signals
         self.gps_detail.page = parsed.page
 
+    def batt_sensors(self):
+        """(volts, current) sensing fitted, for display gating only.
+
+        Volts is the operator's Batt I/V config bit (flag 87). Current has no
+        bit of its own: pCurrentScale == 0 is the FC's own statement that the
+        current channel is absent, so it is read from the parameter widget. An
+        unknown parameter is not an absent sensor, so show the value.
+        """
+        bits = self.current_flag_bits
+        have_iv = bool(bits[87]) if len(bits) > 87 else True
+        if not have_iv:
+            return False, False
+        pw = getattr(self, 'param_window', None)
+        widget = pw.param_widget(int(ParamIndex.CURRENT_SCALE)) if pw is not None else None
+        value = getattr(widget, 'value', None)
+        return True, (True if value is None else value() > 0.0)
+
     def process_packet(self, data: bytes):
         self._last_rx_time = time.monotonic()
         parsed, tag = parse_packet(data, 1.0)
@@ -4102,15 +4119,16 @@ class MainWindow(QMainWindow):
         elif self.current_flag_bits:
             self.update_flag_colors(self.current_flag_bits)
         
-        self.batt_volts.setText(f"{f.battery_volts:.2f} V")
-        self.batt_current.setText(f"{f.battery_current:.1f} A")
-        self.batt_charge.setText(f"{f.battery_charge:.0f} mAh")
+        have_iv, have_curr = self.batt_sensors()
+        self.batt_volts.setText(f"{f.battery_volts:.2f} V" if have_iv else "n/a")
+        self.batt_current.setText(f"{f.battery_current:.1f} A" if have_curr else "n/a")
+        self.batt_charge.setText(f"{f.battery_charge:.0f} mAh" if have_curr else "n/a")
         # Remaining flight time from FC telemetry (seconds)
         rem_sec = getattr(f, 'battery_time_remaining_sec', 0)
-        if rem_sec > 0:
+        if have_curr and rem_sec > 0:
             self.batt_remain.setText(f"{rem_sec//60}:{rem_sec%60:02d}")
         else:
-            self.batt_remain.setText("--:--")
+            self.batt_remain.setText("--:--" if have_curr else "n/a")
         
         self.gyro_roll.setText(f"{f.rate_roll * 57.2958:.1f}")
         self.gyro_pitch.setText(f"{f.rate_pitch * 57.2958:.1f}")

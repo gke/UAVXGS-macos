@@ -622,10 +622,14 @@ class Config1Bits(IntFlag):
     eYawClamp = 0x80              # bit 7 — MR only: clamp yaw differential to throttle headroom
     eEnforceDriveSymmetry = eYawClamp  # legacy .af token — do not re-use
 
-    # bit 6 — FREE (was Test WP mission, folded into emulation 2026-09-23:
-    #   F.Emulation implies the 4-WP test mission). eTestMission kept as an
-    #   alias so legacy .af files still load without clobbering the bit.
-    eUnused1_6 = 0x40
+    # bit 6 — Batt I/V: battery current/voltage sensing is fitted. SET by
+    #   default; when clear the FC forces F.LowBatt false, reports 0 V and 0 A,
+    #   skips the current/voltage sampling and the voltage feedforward, so a
+    #   board with no sensors neither alarms nor divides by a floating reading.
+    #   Legacy aliases kept so older .af files still load.
+    eUseBattIV = 0x40
+    eUseBattVolts = eUseBattIV   # legacy .af token — do not re-use
+    eUnused1_6 = eUseBattIV
     eTestMission = eUnused1_6      # legacy .af token — do not re-use
 
     # bit 2 — Use Mag. When clear, magnetometer is completely out of the
@@ -635,8 +639,8 @@ class Config1Bits(IntFlag):
     eUnused1_2 = eUseMag            # legacy name
     eUsingMag = eUseMag            # legacy .af token — do not re-use
 
-    # Default Config1 = FC DEFAULT_CONFIG1 (params.c): RTHDescend|AltHoldAlarm|UseMag.
-    DEFAULT = eUseRTHDescend | eUseAltHoldAlarm | eUseMag
+    # Default Config1 = FC DEFAULT_CONFIG1 (params.c): RTHDescend|AltHoldAlarm|UseMag|BattIV.
+    DEFAULT = eUseRTHDescend | eUseAltHoldAlarm | eUseMag | eUseBattIV
 
 
 class Config2Bits(IntFlag):
